@@ -1,25 +1,17 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Json, Path, State},
+    extract::{Json, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
 use serde::Deserialize;
 
-use crate::state::AppState;
+use crate::{auth::check_admin, state::AppState};
 
 #[derive(Deserialize)]
 pub struct AddCandidateRequest {
     pub id: String,
-}
-
-fn check_admin(headers: &HeaderMap, admin_token: &str) -> bool {
-    headers
-        .get("X-Admin-Token")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| crate::auth::constant_time_eq(v.as_bytes(), admin_token.as_bytes()))
-        .unwrap_or(false)
 }
 
 pub async fn add_candidate(
@@ -72,15 +64,37 @@ pub async fn add_candidate(
     }
 }
 
+#[derive(Deserialize)]
+pub struct DeleteCandidateQuery {
+    /// Obligatoire pour supprimer un candidat qui a encore des votes :
+    /// la suppression efface aussi ces votes (ON DELETE CASCADE), sans retour possible.
+    #[serde(default)]
+    force: bool,
+}
+
 pub async fn delete_candidate(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(params): Query<DeleteCandidateQuery>,
 ) -> impl IntoResponse {
     if !check_admin(&headers, &state.admin_token) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+
+    let votes = state.counts.get(&id).map(|v| *v).unwrap_or(0);
+    if votes > 0 && !params.force {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "candidate has votes",
+                "votes": votes,
+                "hint": "ajouter ?force=true pour supprimer le candidat ET ses votes (irréversible)",
+            })),
         )
             .into_response();
     }
@@ -92,9 +106,12 @@ pub async fn delete_candidate(
     {
         Ok(result) if result.rows_affected() > 0 => {
             state.counts.remove(&id);
+            // Garde la RAM alignée sur la cascade SQLite.
+            state.votes.retain(|_, candidate_id| candidate_id != &id);
+            tracing::warn!("Candidat {} supprimé avec {} vote(s)", id, votes);
             (
                 StatusCode::OK,
-                Json(serde_json::json!({"status": "deleted"})),
+                Json(serde_json::json!({"status": "deleted", "votes_deleted": votes})),
             )
                 .into_response()
         }

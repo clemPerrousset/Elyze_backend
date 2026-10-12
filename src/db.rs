@@ -62,6 +62,44 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    // Réglages persistants (ex : interrupteur manuel de coupure électorale).
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS settings (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    // ⚠️ Migrations additives uniquement (CREATE ... IF NOT EXISTS, ADD COLUMN) :
+    // jamais de DROP / recréation de table, la base de prod n'est pas jetable.
+    Ok(())
+}
+
+pub async fn get_setting(pool: &SqlitePool, key: &str) -> Result<Option<String>, sqlx::Error> {
+    let row: Option<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = ?")
+        .bind(key)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.map(|(v,)| v))
+}
+
+pub async fn set_setting(pool: &SqlitePool, key: &str, value: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO settings (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(key)
+    .bind(value)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Copie cohérente de toute la base vers `path` (fichier inexistant), sans bloquer les écritures.
+pub async fn backup_into(pool: &SqlitePool, path: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("VACUUM INTO ?").bind(path).execute(pool).await?;
     Ok(())
 }
 
@@ -102,7 +140,8 @@ pub async fn load_counts(pool: &SqlitePool) -> Result<DashMap<String, i64>, sqlx
 }
 
 /// Flush un batch d'opérations en SQLite dans une seule transaction.
-pub async fn flush(pool: &SqlitePool, ops: Vec<PendingOp>) -> Result<(), sqlx::Error> {
+/// Emprunte les ops : en cas d'erreur, l'appelant peut les remettre en file.
+pub async fn flush(pool: &SqlitePool, ops: &[PendingOp]) -> Result<(), sqlx::Error> {
     if ops.is_empty() {
         return Ok(());
     }

@@ -44,6 +44,15 @@ pub fn verify_phone_token(phone_id: &str, token: &str, secret: &str) -> bool {
     false
 }
 
+/// Vérifie l'en-tête `X-Admin-Token` des routes d'administration.
+pub fn check_admin(headers: &axum::http::HeaderMap, admin_token: &str) -> bool {
+    headers
+        .get("X-Admin-Token")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| constant_time_eq(v.as_bytes(), admin_token.as_bytes()))
+        .unwrap_or(false)
+}
+
 /// Comparaison en temps constant pour les secrets comparés hors HMAC
 /// (ex: token admin), afin d'éviter les timing attacks.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

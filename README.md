@@ -123,7 +123,9 @@ Retourne `200 { "status": "already_exists" }` si l'ID existe déjà.
 
 ### DELETE `/candidates/:id` — Supprimer un candidat *(admin)*
 
-Supprime le candidat et tous ses votes associés (cascade).
+Supprime le candidat. **Si le candidat a des votes, la requête est refusée** (`409`) : il faut ajouter `?force=true`, qui supprime aussi tous ses votes (cascade, irréversible — une sauvegarde reste dans `backups/`).
+
+> Pour retirer un candidat de l'app, il suffit de le retirer de la liste côté app : le laisser en base ne gêne pas et conserve les votes.
 
 ```bash
 curl -X DELETE http://VOTRE_SERVEUR:3000/candidates/candidat_42 \
@@ -132,8 +134,61 @@ curl -X DELETE http://VOTRE_SERVEUR:3000/candidates/candidat_42 \
 
 **Réponse `200 OK` :**
 ```json
-{ "status": "deleted" }
+{ "status": "deleted", "votes_deleted": 0 }
 ```
+
+**Réponse `409 Conflict`** (candidat avec votes, sans `?force=true`) :
+```json
+{ "error": "candidate has votes", "votes": 42, "hint": "..." }
+```
+
+---
+
+### GET `/status` — État du service
+
+Toujours accessible, y compris pendant une coupure électorale.
+
+```json
+{ "blackout": false, "until": null, "manual": false }
+```
+
+- `until` : fin de la coupure planifiée en cours (timestamp Unix), `null` si pas de coupure ou coupure manuelle.
+
+---
+
+### POST `/admin/blackout` — Coupure manuelle *(admin)*
+
+```bash
+curl -X POST http://VOTRE_SERVEUR:3000/admin/blackout \
+  -H "Content-Type: application/json" \
+  -H "X-Admin-Token: VOTRE_ADMIN_TOKEN" \
+  -d '{ "enabled": true }'
+```
+
+Persisté en base : la coupure reste active après un redémarrage, jusqu'à `{ "enabled": false }`.
+
+---
+
+## Coupure électorale
+
+La loi interdit de publier des sondages la veille et le jour de chaque tour. Pendant une coupure, `POST /vote`, `GET /votes`, `GET /votes/history` et `GET /votes/:phone_id` répondent :
+
+```
+HTTP/1.1 503 Service Unavailable
+Retry-After: <secondes restantes>
+{ "error": "election_blackout", "message": "...", "until": 1807387200 }
+```
+
+Deux déclencheurs, cumulables :
+
+1. **Planifié** (recommandé) — `BLACKOUT_WINDOWS` dans `.env`, appliqué automatiquement :
+   ```
+   BLACKOUT_WINDOWS=2027-04-09T00:00:00+02:00/2027-04-11T20:00:00+02:00,2027-04-23T00:00:00+02:00/2027-04-25T20:00:00+02:00
+   ```
+   Dates d'exemple, à caler sur le décret de convocation. Certains territoires d'outre-mer votent le samedi : démarrer la fenêtre le vendredi couvre leur « veille ». Une valeur mal formée **empêche le démarrage** (volontaire). Les fenêtres planifiées sont affichées dans les logs au démarrage : les vérifier après chaque modification.
+2. **Manuel** — `POST /admin/blackout` (ci-dessus), pour une urgence ou un scrutin non planifié.
+
+Les routes admin et `/status` restent accessibles. Les votes existants ne sont ni modifiés ni supprimés.
 
 ---
 
@@ -307,12 +362,51 @@ server {
 }
 ```
 
-### 8. Mettre à jour le binaire
+### 8. Mettre à jour le binaire (sans perte de données)
 
 ```bash
-git pull
-cargo build --release
-sudo systemctl restart elyze-vote
+# En local : compiler
+cargo build --release --target x86_64-unknown-linux-musl
+
+# Envoyer sous un autre nom, puis remplacer d'un coup (le binaire en cours n'est jamais écrasé à moitié)
+scp target/x86_64-unknown-linux-musl/release/elyze-vote user@VOTRE_SERVEUR:/opt/elyze/elyze-vote.new
+ssh user@VOTRE_SERVEUR "chmod +x /opt/elyze/elyze-vote.new && mv /opt/elyze/elyze-vote.new /opt/elyze/elyze-vote && sudo systemctl restart elyze-vote"
+
+# Vérifier
+ssh user@VOTRE_SERVEUR "journalctl -u elyze-vote -n 20 --no-pager"
+```
+
+Ce que fait le serveur pour ne rien perdre :
+
+- **Arrêt propre** : sur `systemctl stop/restart` (SIGTERM), il termine les requêtes en cours puis écrit en base les votes encore en file d'attente avant de quitter (log « Arrêt propre terminé »).
+- **Sauvegarde au démarrage** : chaque redémarrage — donc chaque mise à jour — crée `backups/votes-<date>-startup.db` *avant* les migrations.
+- **Sauvegardes périodiques** : toutes les 6 h (`BACKUP_INTERVAL_SECS`), 30 conservées (`BACKUP_KEEP`).
+- **Écriture en échec** : les votes sont remis en file et réessayés, au lieu d'être perdus.
+- **Migrations additives uniquement** (`CREATE TABLE IF NOT EXISTS`) : une mise à jour ne recrée jamais une table existante.
+
+À ne jamais faire dans `/opt/elyze` :
+
+- supprimer ou écraser `votes.db`, `votes.db-wal`, `votes.db-shm` (les trois vont ensemble tant que le serveur tourne) ;
+- `git clean -x` (efface les fichiers ignorés, dont la base) ;
+- copier `votes.db` avec `cp` pendant que le serveur tourne pour la « sauvegarder » : utiliser les fichiers de `backups/`.
+
+### 9. Sauvegardes hors serveur et restauration
+
+Les sauvegardes de `backups/` sont sur la même machine : si le VPS est perdu, elles le sont aussi. Les rapatrier régulièrement (ex. cron sur une autre machine) :
+
+```bash
+rsync -a user@VOTRE_SERVEUR:/opt/elyze/backups/ ~/elyze-backups/
+```
+
+Restaurer une sauvegarde :
+
+```bash
+sudo systemctl stop elyze-vote
+cd /opt/elyze
+mkdir -p before-restore && mv votes.db votes.db-wal votes.db-shm before-restore/ 2>/dev/null
+cp backups/votes-AAAAMMJJ-HHMMSS-auto.db votes.db
+sudo chown www-data:www-data votes.db
+sudo systemctl start elyze-vote
 ```
 
 ---

@@ -6,6 +6,8 @@ use dashmap::DashMap;
 use sqlx::SqlitePool;
 use tokio::sync::Mutex;
 
+use crate::blackout::Blackout;
+
 pub enum PendingOp {
     Upsert(String, String), // phone_id, candidate_id
     Delete(String),         // phone_id
@@ -36,6 +38,10 @@ pub struct AppState {
     pub counts: Arc<DashMap<String, i64>>,
     /// File d'attente des opérations à persister en SQLite.
     pub pending: Arc<Mutex<Vec<PendingOp>>>,
+    /// Sérialise les flush : le flush final à l'arrêt attend un flush périodique en cours.
+    pub flush_lock: Mutex<()>,
+    /// Coupure du service pendant les scrutins (voir src/blackout.rs).
+    pub blackout: Blackout,
     pub hmac_secret: String,
     pub admin_token: String,
     /// État du rate limiting par IP (POST /vote, routes admin).
