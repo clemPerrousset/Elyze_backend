@@ -144,6 +144,29 @@ curl -X DELETE http://VOTRE_SERVEUR:3000/candidates/candidat_42 \
 
 ---
 
+### POST `/candidates/:from/merge-into/:to` — Fusionner un candidat dans un autre *(admin)*
+
+Pour un ralliement : tous les votes de `from` sont transférés à `to` (aucun vote perdu), puis `from` est supprimé. Opération en base atomique (une transaction), RAM alignée ensuite. Les anciens instantanés de `/votes/history` ne sont pas réécrits : la courbe de `to` fait un saut à la date de la fusion.
+
+**Prérequis : la coupure manuelle doit être active** (sinon `409 blackout required`), pour qu'aucun vote n'arrive pendant l'opération. Procédure :
+
+```bash
+H='X-Admin-Token: VOTRE_ADMIN_TOKEN'
+curl -X POST http://VOTRE_SERVEUR:3000/admin/blackout -H "$H" -H "Content-Type: application/json" -d '{"enabled": true}'
+curl -X POST http://VOTRE_SERVEUR:3000/candidates/tondelier_marine/merge-into/melenchon_jeanluc -H "$H"
+curl -X POST http://VOTRE_SERVEUR:3000/candidates/ruffin_francois/merge-into/melenchon_jeanluc -H "$H"
+curl -X POST http://VOTRE_SERVEUR:3000/admin/blackout -H "$H" -H "Content-Type: application/json" -d '{"enabled": false}'
+```
+
+**Réponse `200 OK` :**
+```json
+{ "status": "merged", "from": "tondelier_marine", "to": "melenchon_jeanluc", "votes_moved": 42 }
+```
+
+Erreurs : `400` si `from == to`, `404` si l'un des deux candidats n'existe pas, `409` si la coupure n'est pas active.
+
+---
+
 ### GET `/status` — État du service
 
 Toujours accessible, y compris pendant une coupure électorale.

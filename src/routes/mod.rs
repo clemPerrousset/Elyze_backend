@@ -31,6 +31,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     let admin_routes = Router::new()
         .route("/candidates", post(candidates::add_candidate))
         .route("/candidates/:id", delete(candidates::delete_candidate))
+        .route("/candidates/:from/merge-into/:to", post(candidates::merge_candidate))
         .route("/admin/blackout", post(status::set_blackout))
         .route_layer(from_fn_with_state(state.clone(), rate_limit::limit_admin));
 

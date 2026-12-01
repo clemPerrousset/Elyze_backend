@@ -180,6 +180,29 @@ pub async fn flush(pool: &SqlitePool, ops: &[PendingOp]) -> Result<(), sqlx::Err
     Ok(())
 }
 
+/// Fusionne `from` dans `to` : tous les votes de `from` passent à `to`, puis la ligne
+/// `from` est supprimée (plus aucun vote dessus : la cascade n'efface rien).
+/// Une seule transaction : tout ou rien. Renvoie le nombre de votes déplacés.
+/// Les anciens instantanés (`vote_snapshots`) ne sont volontairement pas réécrits.
+pub async fn merge_candidate(pool: &SqlitePool, from: &str, to: &str) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+
+    let moved = sqlx::query("UPDATE votes SET candidate_id = ? WHERE candidate_id = ?")
+        .bind(to)
+        .bind(from)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+    sqlx::query("DELETE FROM candidates WHERE id = ?")
+        .bind(from)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(moved)
+}
+
 /// Enregistre un instantané des compteurs actuels (un point par candidat, même timestamp).
 pub async fn insert_snapshot(
     pool: &SqlitePool,
@@ -229,5 +252,48 @@ pub async fn get_history(
             query = query.bind(id);
         }
         query.fetch_all(pool).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn temp_pool() -> (SqlitePool, std::path::PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("elyze-test-{}-{nanos}.db", std::process::id()));
+        let pool = create_pool(&format!("sqlite://{}", path.display())).await.unwrap();
+        run_migrations(&pool).await.unwrap();
+        (pool, path)
+    }
+
+    #[tokio::test]
+    async fn merge_moves_votes_and_drops_source_candidate() {
+        let (pool, path) = temp_pool().await;
+        for id in ["a", "b", "c"] {
+            sqlx::query("INSERT INTO candidates (id) VALUES (?)").bind(id).execute(&pool).await.unwrap();
+        }
+        for (phone, cand) in [("p1", "a"), ("p2", "a"), ("p3", "b"), ("p4", "c")] {
+            sqlx::query("INSERT INTO votes (phone_id, candidate_id) VALUES (?, ?)")
+                .bind(phone)
+                .bind(cand)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(merge_candidate(&pool, "a", "c").await.unwrap(), 2);
+
+        let counts = load_counts(&pool).await.unwrap();
+        assert!(counts.get("a").is_none(), "le candidat fusionné doit disparaître");
+        assert_eq!(*counts.get("c").unwrap(), 3);
+        assert_eq!(*counts.get("b").unwrap(), 1);
+        assert_eq!(load_votes(&pool).await.unwrap().len(), 4, "aucun vote perdu");
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
     }
 }
